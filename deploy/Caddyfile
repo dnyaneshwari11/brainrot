@@ -1,0 +1,28 @@
+# SITE_ADDRESS comes from .env:
+#   ":80"                  -> plain HTTP on the VM's IP (good for a first test)
+#   "brainrot.example.com" -> Caddy gets and renews a free HTTPS certificate automatically
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	# API requests go to the Flask/gunicorn container (never exposed to the internet directly)
+	handle /api/* {
+		request_body {
+			max_size 30MB
+		}
+		reverse_proxy backend:5000
+	}
+
+	# Everything else is the React app. Unknown paths fall back to index.html.
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

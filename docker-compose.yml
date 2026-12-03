@@ -1,0 +1,49 @@
+services:
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      APP_ENV: production
+      # Data lives on the named volume below, so it survives restarts and rebuilds.
+      DATABASE_URL: sqlite:////data/brainrot.db
+      VECTOR_STORE_PATH: /data/vector_store
+      UPLOAD_FOLDER: /tmp/uploads
+      # Only your own site may call the API from a browser.
+      CORS_ORIGINS: ${SITE_URL:-*}
+      # The embedding model is already inside the image.
+      HF_HUB_OFFLINE: "1"
+      ANONYMIZED_TELEMETRY: "False"
+    volumes:
+      - brainrot-data:/data
+    expose:
+      - "5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      # loading PyTorch + the embedding model takes a while on a small VM
+      start_period: 180s
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data      # HTTPS certificates
+      - caddy-config:/config
+
+volumes:
+  brainrot-data:
+  caddy-data:
+  caddy-config:

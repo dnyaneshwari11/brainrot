@@ -3,15 +3,32 @@ import {
   Brain, FolderOpen, FileText, MessageCircle,
   Zap, Target, Send, ArrowLeft, User, Upload,
   Lightbulb, Trophy, TrendingUp, BookOpen, Trash2,
-  RotateCcw, Calendar, LogOut, CheckCircle
+  RotateCcw, Calendar, LogOut, CheckCircle,
+  Flame, Star, Baby, Sparkles, Presentation, Globe, MonitorPlay, Link2
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import {
-  uploadDocument, listDocuments, sendQuestion,
+  uploadDocument, addDocumentFromUrl, listDocuments, sendQuestion,
   generateQuiz, deleteDocument, submitQuizResults,
-  getDueCards, getReviewStats, registerUser, loginUser
+  getDueCards, getReviewStats, getStats, registerUser, loginUser
 } from './api/client';
+import ProgressView from './components/ProgressView';
 import './App.css';
+
+// How each kind of source is labelled and which icon represents it
+const SOURCE_META = {
+  pdf: { label: 'PDF', Icon: FileText },
+  docx: { label: 'Word', Icon: FileText },
+  pptx: { label: 'PowerPoint', Icon: Presentation },
+  web: { label: 'Web page', Icon: Globe },
+  youtube: { label: 'YouTube', Icon: MonitorPlay },
+};
+const sourceMeta = (type) => SOURCE_META[type] || SOURCE_META.pdf;
+
+function SourceIcon({ type, ...props }) {
+  const { Icon } = sourceMeta(type);
+  return <Icon {...props} />;
+}
 
 export default function App() {
   // Auth state
@@ -38,6 +55,13 @@ export default function App() {
   const [generatingQuiz, setGeneratingQuiz] = useState(false);
   const [reviewStats, setReviewStats] = useState(null);
   const [dueCards, setDueCards] = useState([]);
+  const [stats, setStats] = useState(null);          // XP, level, streak, daily activity
+  const [uploadTab, setUploadTab] = useState('file'); // 'file' | 'link'
+  const [linkUrl, setLinkUrl] = useState('');
+  const [uploadError, setUploadError] = useState('');
+  const [eli5, setEli5] = useState(false);            // "explain like I'm 5" mode for chat
+  const [quizMode, setQuizMode] = useState('quiz');   // 'quiz' | 'review'
+  const [rewards, setRewards] = useState(null);       // XP result shown after a quiz
   const messagesEndRef = useRef(null);
 
   // Check if already logged in on load
@@ -53,6 +77,7 @@ export default function App() {
     if (user) {
       fetchDocuments();
       fetchReviewStats();
+      fetchStats();
     }
   }, [user]);
 
@@ -99,6 +124,8 @@ export default function App() {
     localStorage.removeItem('user');
     setUser(null);
     setDocuments([]);
+    setStats(null);
+    setEli5(false);
     setView('home');
   };
 
@@ -120,6 +147,13 @@ export default function App() {
     } catch (err) { console.error(err); }
   };
 
+  const fetchStats = async () => {
+    try {
+      const res = await getStats();
+      setStats(res.data);
+    } catch (err) { console.error(err); }
+  };
+
   const handleFileChange = (e) => {
     setSelectedFile(e.target.files[0]);
     setStatusMsg('');
@@ -129,12 +163,33 @@ export default function App() {
     if (!selectedFile) return;
     setUploading(true);
     setStatusMsg('');
+    setUploadError('');
     try {
       await uploadDocument(selectedFile);
       setStatusMsg('success');
       setSelectedFile(null);
       fetchDocuments();
-    } catch {
+    } catch (err) {
+      setUploadError(err.response?.data?.error || 'Upload failed. Make sure your Flask server is running.');
+      setStatusMsg('error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleAddLink = async () => {
+    const url = linkUrl.trim();
+    if (!url || uploading) return;
+    setUploading(true);
+    setStatusMsg('');
+    setUploadError('');
+    try {
+      await addDocumentFromUrl(url);
+      setStatusMsg('success');
+      setLinkUrl('');
+      fetchDocuments();
+    } catch (err) {
+      setUploadError(err.response?.data?.error || "Couldn't import that link. Make sure your Flask server is running.");
       setStatusMsg('error');
     } finally {
       setUploading(false);
@@ -166,6 +221,8 @@ export default function App() {
     if (doc.status !== 'ready') return;
     setSelectedDoc(doc);
     setView('quiz');
+    setQuizMode('quiz');
+    setRewards(null);
     setGeneratingQuiz(true);
     setQuizQuestions([]);
     setAnswers({});
@@ -173,8 +230,8 @@ export default function App() {
     try {
       const res = await generateQuiz(doc.id);
       setQuizQuestions(res.data.questions);
-    } catch {
-      alert('Failed to generate quiz. Try again.');
+    } catch (err) {
+      alert(err.response?.data?.error || 'Failed to generate quiz. Try again.');
       setView('home');
     } finally {
       setGeneratingQuiz(false);
@@ -187,14 +244,17 @@ export default function App() {
     setAnswers(newAnswers);
     if (Object.keys(newAnswers).length === quizQuestions.length) {
       setQuizDone(true);
+      // Review cards come from /api/review/due and carry `question_id` (not `id`).
+      // The server grades the picked letter itself, so we only send what was chosen.
       const results = quizQuestions.map((q, i) => ({
-        question_id: q.id,
-        document_id: selectedDoc.id,
-        was_correct: newAnswers[i]?.startsWith(q.correct)
+        question_id: q.id ?? q.question_id,
+        selected: newAnswers[i]?.charAt(0)
       }));
       try {
-        await submitQuizResults(results);
+        const res = await submitQuizResults(results, quizMode);
+        setRewards(res.data);
         fetchReviewStats();
+        fetchStats();
       } catch (err) { console.error(err); }
     }
   };
@@ -202,31 +262,51 @@ export default function App() {
   const getScore = () =>
     quizQuestions.filter((q, i) => answers[i]?.startsWith(q.correct)).length;
 
-  const handleSend = async () => {
-    if (!question.trim() || !selectedDoc || loading) return;
-    const q = question;
-    setMessages(prev => [...prev, { role: 'user', text: q }]);
+  // textOverride / modeOverride let the "Explain simply" button send a one-off ELI5 question.
+  const handleSend = async (textOverride, modeOverride) => {
+    const q = (typeof textOverride === 'string' ? textOverride : question).trim();
+    if (!q || !selectedDoc || loading) return;
+    const mode = modeOverride || (eli5 ? 'eli5' : 'normal');
+
+    setMessages(prev => [
+      ...prev,
+      { role: 'user', text: q },
+      { role: 'ai', text: '', loading: true }
+    ]);
     setQuestion('');
     setLoading(true);
-    setMessages(prev => [...prev, { role: 'ai', text: '', loading: true }]);
     try {
       const history = messages
-        .filter(m => !m.loading)
+        .filter(m => !m.loading && !m.error)
         .map(m => ({ role: m.role === 'ai' ? 'assistant' : 'user', content: m.text }));
-      const res = await sendQuestion(selectedDoc.id, q, history);
+      const res = await sendQuestion(selectedDoc.id, q, history, mode);
       setMessages(prev => [
         ...prev.slice(0, -1),
-        { role: 'ai', text: res.data.answer }
+        { role: 'ai', text: res.data.answer, mode: res.data.mode }
       ]);
-    } catch {
+      fetchStats();
+    } catch (err) {
       setMessages(prev => [
         ...prev.slice(0, -1),
-        { role: 'ai', text: 'Something went wrong. Please try again.' }
+        { role: 'ai', text: err.response?.data?.error || 'Something went wrong. Please try again.', error: true }
       ]);
     } finally {
       setLoading(false);
     }
   };
+
+  // Re-ask the question that led to this answer, but in explain-like-I'm-5 mode
+  const handleExplainSimply = (index) => {
+    for (let j = index - 1; j >= 0; j--) {
+      if (messages[j].role === 'user') {
+        handleSend(`Explain this simply: ${messages[j].text}`, 'eli5');
+        return;
+      }
+    }
+  };
+
+  const canExplainSimply = (msg, i) =>
+    i > 0 && msg.role === 'ai' && !msg.loading && !msg.error && msg.mode !== 'eli5';
 
   const getOptionClass = (q, i, opt) => {
     if (answers[i] === undefined) return '';
@@ -391,8 +471,20 @@ export default function App() {
           <span className={view === 'home' ? 'active' : ''} onClick={() => setView('home')}>Home</span>
           <span onClick={() => { setView('home'); setTimeout(() => { document.querySelector('.docs-section')?.scrollIntoView({ behavior: 'smooth' }); }, 100); }}>My Docs</span>
           <span className={view === 'review' ? 'active' : ''} onClick={() => { setView('review'); fetchReviewStats(); }}>Review</span>
+          <span className={view === 'progress' ? 'active' : ''} onClick={() => { setView('progress'); fetchStats(); }}>Progress</span>
         </div>
         <div className="nav-right">
+          {stats && (
+            <button
+              className={`nav-xp ${stats.current_streak > 0 ? 'lit' : ''}`}
+              onClick={() => { setView('progress'); fetchStats(); }}
+              title={`${stats.current_streak}-day streak · ${stats.total_xp} XP`}
+            >
+              <Flame size={14} strokeWidth={2.2} /> {stats.current_streak}
+              <span className="nav-xp-sep" />
+              <Star size={13} strokeWidth={2.2} /> Lv {stats.level}
+            </button>
+          )}
           <span style={{ fontSize: 13, color: 'rgba(255,255,255,0.5)', marginRight: 8 }}>
             {user.name}
           </span>
@@ -409,39 +501,80 @@ export default function App() {
             <div className="hero-badge">✦ AI-Powered Study Assistant</div>
             <h1>Turn your PDFs into<br /><span>conversations.</span></h1>
             <div className="hero-divider" />
-            <p>Stop reading. Start understanding. Upload any study material and chat with it using AI — grounded in your actual documents.</p>
+            <p>Stop reading. Start understanding. Upload a PDF, Word doc or slides, or paste a web page or YouTube link, and chat with it using AI — grounded in your actual material.</p>
           </div>
 
           <div className="main-content">
-            <label className={`upload-box ${selectedFile ? 'has-file' : ''}`}>
-              <input type="file" accept=".pdf" onChange={handleFileChange} />
-              <div className="upload-icon-wrap">
-                <FolderOpen size={26} color="#fff" strokeWidth={1.8} />
-              </div>
-              <h3>{selectedFile ? 'File ready to upload' : 'Select a PDF to get started'}</h3>
-              <small>{selectedFile ? '' : 'Drag & drop or click to browse'}</small>
-              {selectedFile && (
-                <div className="file-name">
-                  <FileText size={13} style={{ marginRight: 5 }} />
-                  {selectedFile.name}
-                </div>
-              )}
-            </label>
-
-            {selectedFile && (
-              <button className="upload-cta" onClick={handleUpload} disabled={uploading}>
-                <Upload size={15} style={{ marginRight: 7 }} />
-                {uploading ? 'Processing...' : 'Upload & Process'}
+            <div className="source-tabs">
+              <button
+                className={uploadTab === 'file' ? 'active' : ''}
+                onClick={() => { setUploadTab('file'); setStatusMsg(''); }}
+              >
+                <FolderOpen size={14} /> File
               </button>
+              <button
+                className={uploadTab === 'link' ? 'active' : ''}
+                onClick={() => { setUploadTab('link'); setStatusMsg(''); }}
+              >
+                <Link2 size={14} /> Web link or YouTube
+              </button>
+            </div>
+
+            {uploadTab === 'file' ? (
+              <>
+                <label className={`upload-box ${selectedFile ? 'has-file' : ''}`}>
+                  <input type="file" accept=".pdf,.docx,.pptx" onChange={handleFileChange} />
+                  <div className="upload-icon-wrap">
+                    <FolderOpen size={26} color="#fff" strokeWidth={1.8} />
+                  </div>
+                  <h3>{selectedFile ? 'File ready to upload' : 'Select a PDF, Word or PowerPoint file'}</h3>
+                  <small>{selectedFile ? '' : 'PDF · DOCX · PPTX · up to 25 MB'}</small>
+                  {selectedFile && (
+                    <div className="file-name">
+                      <FileText size={13} style={{ marginRight: 5 }} />
+                      {selectedFile.name}
+                    </div>
+                  )}
+                </label>
+
+                {selectedFile && (
+                  <button className="upload-cta" onClick={handleUpload} disabled={uploading}>
+                    <Upload size={15} style={{ marginRight: 7 }} />
+                    {uploading ? 'Processing...' : 'Upload & Process'}
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="link-box">
+                <div className="upload-icon-wrap">
+                  <Globe size={26} color="#fff" strokeWidth={1.8} />
+                </div>
+                <h3>Paste a link to study from</h3>
+                <small>An article or blog post, or a YouTube video that has captions</small>
+                <div className="link-input-row">
+                  <input
+                    type="url"
+                    placeholder="https://..."
+                    value={linkUrl}
+                    onChange={e => setLinkUrl(e.target.value)}
+                    onKeyDown={e => e.key === 'Enter' && handleAddLink()}
+                    disabled={uploading}
+                  />
+                  <button className="link-add-btn" onClick={handleAddLink} disabled={uploading || !linkUrl.trim()}>
+                    {uploading ? 'Importing...' : 'Add'}
+                  </button>
+                </div>
+              </div>
             )}
 
-            {statusMsg === 'success' && <div className="status-msg success">Uploaded successfully! Select it below to start chatting.</div>}
-            {statusMsg === 'error' && <div className="status-msg error">Upload failed. Make sure your Flask server is running.</div>}
+            {statusMsg === 'success' && <div className="status-msg success">Added successfully! Select it below to start chatting.</div>}
+            {statusMsg === 'error' && <div className="status-msg error">{uploadError || 'Upload failed. Make sure your Flask server is running.'}</div>}
 
             <div className="doc-chips">
               <div className="chip"><span className="chip-dot" /> Research papers</div>
-              <div className="chip"><span className="chip-dot" /> Textbooks</div>
-              <div className="chip"><span className="chip-dot" /> Lecture notes</div>
+              <div className="chip"><span className="chip-dot" /> Lecture slides</div>
+              <div className="chip"><span className="chip-dot" /> Articles</div>
+              <div className="chip"><span className="chip-dot" /> YouTube lectures</div>
             </div>
 
             <div className="features">
@@ -475,10 +608,10 @@ export default function App() {
                 <div className="doc-list">
                   {documents.map(doc => (
                     <div key={doc.id} className="doc-item">
-                      <div className="doc-icon"><FileText size={18} strokeWidth={1.8} /></div>
+                      <div className="doc-icon"><SourceIcon type={doc.source_type} size={18} strokeWidth={1.8} /></div>
                       <div className="doc-info">
                         <div className="doc-name">{doc.filename}</div>
-                        <div className="doc-meta">{doc.status === 'ready' ? 'Ready' : doc.status}</div>
+                        <div className="doc-meta">{sourceMeta(doc.source_type).label} · {doc.status === 'ready' ? 'Ready' : doc.status}</div>
                       </div>
                       <div style={{ display: 'flex', gap: 8 }}>
                         <button className="doc-action-btn" onClick={() => handleSelectDoc(doc)} disabled={doc.status !== 'ready'}>
@@ -505,15 +638,25 @@ export default function App() {
         <div className="chat-page">
           <div className="chat-topbar">
             <div className="chat-topbar-left">
-              <div className="chat-doc-icon"><FileText size={18} color="#fff" strokeWidth={1.8} /></div>
+              <div className="chat-doc-icon"><SourceIcon type={selectedDoc.source_type} size={18} color="#fff" strokeWidth={1.8} /></div>
               <div>
                 <div className="chat-doc-name">{selectedDoc.filename}</div>
                 <div className="chat-doc-status"><span className="online-dot" /> AI is ready</div>
               </div>
             </div>
-            <button className="back-btn" onClick={() => setView('home')}>
-              <ArrowLeft size={14} style={{ marginRight: 5 }} />Back
-            </button>
+            <div className="chat-topbar-right">
+              <button
+                className={`eli5-toggle ${eli5 ? 'on' : ''}`}
+                onClick={() => setEli5(v => !v)}
+                aria-pressed={eli5}
+                title="Explain like I'm 5: simple words and everyday examples"
+              >
+                <Baby size={14} /> ELI5 {eli5 ? 'on' : 'off'}
+              </button>
+              <button className="back-btn" onClick={() => setView('home')}>
+                <ArrowLeft size={14} style={{ marginRight: 5 }} />Back
+              </button>
+            </div>
           </div>
 
           <div className="chat-messages">
@@ -530,6 +673,16 @@ export default function App() {
                     ? <div className="typing-dots"><span /><span /><span /></div>
                     : <ReactMarkdown>{msg.text}</ReactMarkdown>
                   }
+                  {(msg.mode === 'eli5' || canExplainSimply(msg, i)) && (
+                    <div className="msg-actions">
+                      {msg.mode === 'eli5' && <span className="eli5-tag"><Baby size={11} /> Simple mode</span>}
+                      {canExplainSimply(msg, i) && (
+                        <button className="explain-btn" onClick={() => handleExplainSimply(i)} disabled={loading}>
+                          <Sparkles size={12} /> Explain simply
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
@@ -540,17 +693,17 @@ export default function App() {
             <div className="input-wrapper">
               <input
                 type="text"
-                placeholder="Ask anything about your document..."
+                placeholder={eli5 ? "Ask anything, I'll explain it like you're 5..." : 'Ask anything about your document...'}
                 value={question}
                 onChange={e => setQuestion(e.target.value)}
                 onKeyDown={e => e.key === 'Enter' && handleSend()}
                 disabled={loading}
               />
-              <button className="send-btn" onClick={handleSend} disabled={loading || !question.trim()}>
+              <button className="send-btn" onClick={() => handleSend()} disabled={loading || !question.trim()}>
                 <Send size={16} color="#fff" strokeWidth={2} />
               </button>
             </div>
-            <p className="input-hint">Press Enter to send · Answers grounded in your document</p>
+            <p className="input-hint">Press Enter to send · Answers grounded in your document{eli5 ? ' · ELI5 mode is on' : ''}</p>
           </div>
         </div>
       )}
@@ -560,7 +713,7 @@ export default function App() {
         <div className="quiz-page">
           <div className="quiz-header">
             <div className="quiz-header-left">
-              <h2>Quiz</h2>
+              <h2>{quizMode === 'review' ? 'Review Session' : 'Quiz'}</h2>
               <p>{selectedDoc?.filename}</p>
             </div>
             {!generatingQuiz && quizQuestions.length > 0 && (
@@ -621,13 +774,38 @@ export default function App() {
                 )}
               </h2>
               <p>You answered {getScore()} out of {quizQuestions.length} questions correctly.</p>
+              {rewards && rewards.answered > 0 && (
+                <div className="reward-row">
+                  <span className="reward-chip xp"><Zap size={13} /> +{rewards.xp_earned} XP</span>
+                  {rewards.stats && (
+                    <span className="reward-chip"><Flame size={13} /> {rewards.stats.current_streak}-day streak</span>
+                  )}
+                  {rewards.leveled_up && rewards.stats && (
+                    <span className="reward-chip level"><Star size={13} /> Level up! You're level {rewards.stats.level}</span>
+                  )}
+                </div>
+              )}
+              {rewards?.capped && (
+                <p className="reward-note">Daily XP limit reached for this activity. Your streak still counts!</p>
+              )}
               <div className="quiz-actions">
-                <button className="btn-retake" onClick={() => handleStartQuiz(selectedDoc)}>Retake Quiz</button>
+                {quizMode === 'quiz' && (
+                  <button className="btn-retake" onClick={() => handleStartQuiz(selectedDoc)}>Retake Quiz</button>
+                )}
                 <button className="btn-back-home" onClick={() => setView('home')}>Back to Home</button>
               </div>
             </div>
           )}
         </div>
+      )}
+
+      {/* PROGRESS: streaks, XP, charts */}
+      {view === 'progress' && (
+        <ProgressView
+          stats={stats}
+          onBack={() => setView('home')}
+          onStartReview={() => { setView('review'); fetchReviewStats(); }}
+        />
       )}
 
       {/* REVIEW DASHBOARD */}
@@ -690,6 +868,8 @@ export default function App() {
                     setQuizQuestions(dueCards);
                     setAnswers({});
                     setQuizDone(false);
+                    setQuizMode('review');
+                    setRewards(null);
                     setSelectedDoc({ id: dueCards[0].document_id, filename: 'Review Session' });
                     setView('quiz');
                   }}

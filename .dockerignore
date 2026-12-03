@@ -1,0 +1,8 @@
+# Root-context build (the web image) only needs the frontend folder
+backend
+deploy/backups
+backups
+.git
+.env
+**/node_modules
+frontend/build

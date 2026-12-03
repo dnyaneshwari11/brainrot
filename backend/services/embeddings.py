@@ -1,11 +1,12 @@
+import os
 import chromadb
 from sentence_transformers import SentenceTransformer
 
 # Load the embedding model once (this happens at import time)
 model = SentenceTransformer('all-MiniLM-L6-v2')
 
-# Persistent Chroma client - stores data in vector_store/ folder
-chroma_client = chromadb.PersistentClient(path="vector_store")
+# Persistent Chroma client - stores data in vector_store/ (or $VECTOR_STORE_PATH)
+chroma_client = chromadb.PersistentClient(path=os.getenv("VECTOR_STORE_PATH", "vector_store"))
 collection = chroma_client.get_or_create_collection(name="chunks")
 
 

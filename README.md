@@ -2,7 +2,7 @@
 
 > Turn your PDFs into conversations. Stop reading. Start understanding.
 
-Brainrot is an AI-powered study assistant that lets you upload any PDF — a research paper, textbook, lecture notes — and actually talk to it. Ask questions, get grounded answers, take auto-generated quizzes, and let the app track what you need to review next.
+Brainrot is an AI-powered study assistant that lets you upload a PDF, Word doc or slide deck — or paste a web page or YouTube link — and actually talk to it. Ask questions, get grounded answers, take auto-generated quizzes, and let the app track what you need to review next.
 
 Built because studying shouldn't feel like a chore.
 
@@ -19,6 +19,12 @@ Most people highlight PDFs, re-read them three times, and still forget everythin
 **Spaced repetition** — got something wrong? The app remembers. Using the SM-2 algorithm (the same one Anki uses), it schedules those questions to come back at the right time so you actually retain them.
 
 **Review dashboard** — see how many cards are due today, how many you've mastered, and start a focused review session.
+
+**Many kinds of sources** — upload PDF, DOCX or PPTX files (up to 25 MB), or paste a web article or a YouTube video link (the transcript is imported). Everything goes through the same chunking, embedding and RAG pipeline.
+
+**Explain like I'm 5** — flip the ELI5 toggle in chat, or press *Explain simply* under any answer, to get the same grounded answer in plain words with an everyday comparison.
+
+**Streaks, XP and progress** — earn XP for quizzes, reviews and questions, level up, keep a daily streak, and see your XP and quiz accuracy over the last 30 days on the Progress page.
 
 Everything is tied to your account. Your documents, your quiz history, your review schedule. Nobody else sees your stuff.
 
@@ -41,6 +47,9 @@ Backend
 - ChromaDB — local vector database
 - Sentence Transformers (all-MiniLM-L6-v2) — local embeddings, no API cost
 - Groq API (Llama 3.3 70B) — LLM for answers and quiz generation
+- python-docx / python-pptx — DOCX and PPTX text extraction
+- youtube-transcript-api — YouTube transcripts (no API key)
+- trafilatura — clean article text from web pages
 - Flask-JWT-Extended — token-based authentication
 - bcrypt — password hashing
 - SM-2 algorithm — spaced repetition scheduling
@@ -80,6 +89,8 @@ Start the server:
 python app.py
 ```
 
+Upgrading an existing install? Just run `pip install -r requirements.txt` again. New database columns and tables are added automatically the next time the server starts, and your data is kept.
+
 
 Frontend
 
@@ -97,6 +108,10 @@ Backend runs on `http://127.0.0.1:5000` and frontend on `http://localhost:3000`.
 
 ```
 brainrot/
+├── docker-compose.yml           # production setup: backend + Caddy web server
+├── .env.example                 # settings for the deployment
+├── DEPLOY_GCP.md                # step-by-step Google Cloud guide
+├── deploy/                      # Caddyfile, web image, backup script
 ├── backend/
 │   ├── app.py
 │   ├── config.py
@@ -105,21 +120,65 @@ brainrot/
 │   │   ├── auth.py
 │   │   ├── documents.py
 │   │   ├── chat.py
-│   │   └── quiz.py
+│   │   ├── quiz.py
+│   │   └── stats.py
 │   └── services/
-│       ├── parser.py
+│       ├── parser.py            # PDF / DOCX / PPTX text extraction
+│       ├── web_source.py        # web pages + YouTube transcripts (with SSRF guard)
 │       ├── chunker.py
 │       ├── embeddings.py
-│       ├── rag.py
+│       ├── rag.py               # normal + ELI5 prompts
 │       ├── quiz_gen.py
-│       └── spaced_repetition.py
+│       ├── spaced_repetition.py
+│       └── gamification.py      # XP, levels, streaks
 │
 └── frontend/
     └── src/
         ├── App.js
         ├── App.css
+        ├── App.test.js
+        ├── components/
+        │   └── ProgressView.js  # streak, level and charts
         └── api/
             └── client.js
+```
+
+---
+
+## How XP and streaks work
+
+| Activity | XP |
+| --- | --- |
+| Correct quiz answer | 10 |
+| Correct review card | 8 |
+| Finishing a quiz or review | +5 |
+| Perfect quiz (3+ questions) | +10 |
+| Chat question | 2 (max 20 per day) |
+
+Quiz and review XP is capped at 300 per day each so replaying the same questions can't be farmed. Answers are graded on the server, not in the browser. Level N starts at `50 × (N−1)²` XP. Your streak goes up by one for each day you do anything, and a day is your own local calendar day (the browser sends its UTC offset).
+
+## Known limits of link imports
+
+- YouTube only works for videos that have captions, and YouTube sometimes blocks transcript requests from cloud servers, so it can work locally and fail after deployment.
+- Web pages that need JavaScript to show their content, or that are paywalled or behind a login, can't be read.
+- The server refuses links to private or internal addresses. If you deploy this publicly, also block outbound traffic to private IP ranges at the network level.
+
+## Deploying
+
+The project is ready to run on a single VM with Docker (Caddy for the website and free HTTPS, gunicorn for the backend, your data on a persistent volume). The full walkthrough for Google Cloud is in [`DEPLOY_GCP.md`](DEPLOY_GCP.md). The short version:
+
+```bash
+cp .env.example .env     # add your Groq key, a random JWT secret and your site address
+docker compose up -d --build
+```
+
+Local development is unchanged: run `python app.py` in `backend` and `npm start` in `frontend`.
+
+## Running the tests
+
+```bash
+cd frontend
+npm test
 ```
 
 ---

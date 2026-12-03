@@ -1,10 +1,7 @@
-import os
 import json
 import random
-from groq import Groq
 from models import Chunk
-
-client = Groq(api_key=os.getenv('GROQ_API_KEY'))
+from services.llm import chat_completion
 
 
 def normalize_questions(questions):
@@ -76,9 +73,8 @@ Important:
 - return only the JSON array, no other text
 - generate UNIQUE questions different from previous attempts"""
 
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[
+    raw = chat_completion(
+        [
             {
                 "role": "system",
                 "content": "You are a quiz generator. Output only valid JSON arrays."
@@ -88,11 +84,9 @@ Important:
                 "content": prompt
             }
         ],
-        max_tokens=2000,
+        max_tokens=4000,
         temperature=0.9
     )
-
-    raw = response.choices[0].message.content.strip()
 
     if not raw:
         raise ValueError("Model returned empty response")
